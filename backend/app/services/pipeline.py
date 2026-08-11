@@ -196,12 +196,21 @@ def _compare_answers(
             method="symbolic_normalization",
             evidence_type=EvidenceType.UNVERIFIED,
         )
+    # 독립 풀이가 스스로 확신하지 못한(uncertain) 상태라면, 그 답을 SymPy로 비교했다는
+    # 사실만으로 강한 근거(SYMPY_VERIFIED)를 주장하지 않는다. "결정되지 않음" 같은
+    # 서술이 SymPy 파서에서 우연히 유효한 기호로 취급되어, 마치 확실히 검증된 수치
+    # 비교처럼 보이는 것을 막기 위함이다.
+    evidence_type = (
+        EvidenceType.SYMPY_VERIFIED
+        if independent_solution.status == SolutionStatus.SOLVED
+        else EvidenceType.UNVERIFIED
+    )
     return AnswerComparison(
         provided=provided_answer,
         independent=candidate,
         matched=norm_provided == norm_independent,
         method="symbolic_normalization",
-        evidence_type=EvidenceType.SYMPY_VERIFIED,
+        evidence_type=evidence_type,
     )
 
 

@@ -3,7 +3,8 @@ import json
 import pytest
 
 from app.schemas.analysis_request import AnalysisRequest
-from app.schemas.common import Subject, Verdict
+from app.schemas.common import EvidenceType, SolutionStatus, Subject, Verdict
+from app.schemas.independent_solution import IndependentSolution
 from app.services import pipeline as pipeline_module
 from tests.fakes import FakeLLMProvider
 
@@ -339,3 +340,25 @@ async def test_stream_emits_events_in_order_and_skips_solution_review_when_absen
     assert events[-1]["type"] == "result"
     assert events[-1]["result"].verdict == Verdict.PASS_
     assert fake.calls  # provider가 실제로 호출됐는지(가짜 진행률이 아님을 뒷받침)
+
+
+def test_compare_answers_uncertain_status_does_not_claim_sympy_verified():
+    """독립 풀이가 스스로 확신하지 못한 채(uncertain) 내놓은 서술형 답('undetermined' 등)이
+    provided_answer와 우연히 다르게 파싱되더라도, SYMPY_VERIFIED로 과대 표기해서는 안 된다."""
+    independent = IndependentSolution(
+        status=SolutionStatus.UNCERTAIN,
+        final_answer="undetermined",
+        answer_normalized="undetermined",
+    )
+    comparison = pipeline_module._compare_answers("0", independent)
+    assert comparison.matched is False
+    assert comparison.evidence_type == EvidenceType.UNVERIFIED
+
+
+def test_compare_answers_solved_status_still_claims_sympy_verified():
+    independent = IndependentSolution(
+        status=SolutionStatus.SOLVED, final_answer="9", answer_normalized="9"
+    )
+    comparison = pipeline_module._compare_answers("9", independent)
+    assert comparison.matched is True
+    assert comparison.evidence_type == EvidenceType.SYMPY_VERIFIED
