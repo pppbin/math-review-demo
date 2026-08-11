@@ -28,7 +28,7 @@ class AnalysisRecord(Base):
     status: Mapped[str] = mapped_column(String(20))
 
     problem_text: Mapped[str] = mapped_column(Text)
-    solution_text: Mapped[str] = mapped_column(Text)
+    solution_text: Mapped[str | None] = mapped_column(Text, nullable=True)
     provided_answer: Mapped[str] = mapped_column(String(500))
     subject: Mapped[str] = mapped_column(String(50))
 

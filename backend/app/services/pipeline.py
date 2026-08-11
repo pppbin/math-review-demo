@@ -3,17 +3,26 @@
     A. 입력 검증 및 정규화 — schemas.AnalysisRequest가 이미 처리
     B. 문제 IR 생성 — 문제 원문만 LLM에 전달
     C. 독립 풀이 — 문제 원문과 IR만 전달. solution_text/provided_answer는 절대 전달하지 않는다
-    D. 해설 검토 — 문제, IR, 해설, 정답, 독립 풀이를 함께 전달
+    D. 해설 검토 — 해설(solution_text)이 제공된 경우에만 실행. 문제, IR, 해설, 정답, 독립
+       풀이를 함께 전달한다. 해설은 선택 입력이므로 없으면 이 단계를 건너뛴다(실패 아님).
     E. SymPy 검증 — services.sympy_verifier 사용. 화이트리스트 밖 연산은 unsupported로 기록
     F. 판정 종합 — services.verdict의 규칙 기반 함수 사용. LLM에 최종 판정을 맡기지 않는다
 
 각 단계는 별도의 모델 호출로 분리되어 있다. 모델 응답은 Pydantic 스키마로 검증하고,
 실패하면 동일 스키마로 1회 재시도한 뒤 그래도 실패하면 AnalysisFailure로 정직하게
 기록한다(임의의 정규식으로 JSON을 복구하지 않는다).
+
+`stream_analysis_pipeline()`은 각 단계가 시작/완료/실패/건너뜀될 때마다 진행 상황
+이벤트를 실시간으로 yield하는 async generator다(실제 진행 과정을 그대로 보여주기
+위함이며, 가짜 진행률이 아니다). `run_analysis_pipeline()`은 이 제너레이터를 소비해
+최종 결과만 반환하는 얇은 래퍼로, 스트리밍이 필요 없는 호출자를 위해 유지한다.
 """
 
-import json
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any, Literal, TypedDict
+
+import json
 
 from pydantic import BaseModel, ValidationError
 
@@ -54,6 +63,32 @@ _RETRY_NOTE = (
 )
 
 _MAX_ATTEMPTS = 2
+
+StageName = Literal["problem_ir", "independent_solution", "solution_review", "sympy_verification", "verdict"]
+
+STAGE_LABELS: dict[StageName, str] = {
+    "problem_ir": "문제 구조화",
+    "independent_solution": "독립 풀이",
+    "solution_review": "해설 검토",
+    "sympy_verification": "SymPy 검증",
+    "verdict": "판정 종합",
+}
+
+
+class PipelineEvent(TypedDict, total=False):
+    type: Literal["stage_start", "stage_complete", "stage_failed", "stage_skipped", "result"]
+    stage: StageName
+    label: str
+    detail: str
+    message: str
+    reason: str
+    result: AnalysisResult
+
+
+def _event(type_: str, stage: StageName, **extra: Any) -> PipelineEvent:
+    event: PipelineEvent = {"type": type_, "stage": stage, "label": STAGE_LABELS[stage]}  # type: ignore[typeddict-item]
+    event.update(extra)  # type: ignore[typeddict-item]
+    return event
 
 
 async def _call_structured(
@@ -106,7 +141,7 @@ def _build_independent_solver_user_prompt(problem_text: str, problem_ir: Problem
     """독립 풀이 프롬프트. 문제 원문과 IR만 포함한다.
 
     solution_text와 provided_answer는 이 함수의 인자에도, 반환값에도 절대 포함되지
-    않는다(section 2.1). 회귀 테스트(tests/test_pipeline_no_leakage.py)로 고정한다.
+    않는다(section 2.1). 회귀 테스트(tests/test_pipeline_integration.py)로 고정한다.
     """
     ir_json = problem_ir.model_dump_json()
     return f"[문제 원문]\n{problem_text}\n\n[문제 IR]\n{ir_json}"
@@ -196,12 +231,15 @@ def _compute_condition_usage(
     ]
 
 
-async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> AnalysisResult:
+async def stream_analysis_pipeline(
+    request: AnalysisRequest, analysis_id: str
+) -> AsyncIterator[PipelineEvent]:
     settings = get_settings()
     provider = get_llm_provider()
     failures: list[AnalysisFailure] = []
 
     # B. 문제 IR — 문제 원문만 전달
+    yield _event("stage_start", "problem_ir")
     problem_ir_model, ir_failure = await _call_structured(
         provider,
         stage="problem_ir",
@@ -212,10 +250,19 @@ async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> A
     problem_ir = problem_ir_model if isinstance(problem_ir_model, ProblemIR) else None
     if ir_failure:
         failures.append(ir_failure)
+        yield _event("stage_failed", "problem_ir", message=ir_failure.message)
+    else:
+        assert problem_ir is not None
+        yield _event(
+            "stage_complete",
+            "problem_ir",
+            detail=f"조건 {len(problem_ir.constraints)}개, 변수 {len(problem_ir.variables)}개 추출",
+        )
 
     # C. 독립 풀이 — 문제 원문 + IR만 전달, 해설/정답은 절대 전달하지 않는다
     independent_solution: IndependentSolution | None = None
     if problem_ir is not None:
+        yield _event("stage_start", "independent_solution")
         solution_model, solve_failure = await _call_structured(
             provider,
             stage="independent_solution",
@@ -228,10 +275,29 @@ async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> A
         )
         if solve_failure:
             failures.append(solve_failure)
+            yield _event("stage_failed", "independent_solution", message=solve_failure.message)
+        else:
+            assert independent_solution is not None
+            yield _event(
+                "stage_complete",
+                "independent_solution",
+                detail=f"status={independent_solution.status.value}"
+                + (
+                    f", 답={independent_solution.final_answer}"
+                    if independent_solution.final_answer
+                    else ""
+                ),
+            )
+    else:
+        yield _event("stage_skipped", "independent_solution", reason="문제 구조화 실패로 진행할 수 없음")
 
-    # D. 해설 검토 — 문제, IR, 해설, 정답, 독립 풀이를 모두 전달
+    # D. 해설 검토 — 해설은 선택 입력이다. 없으면 건너뛴다(실패 아님).
     solution_review: SolutionReview | None = None
-    if problem_ir is not None and independent_solution is not None:
+    solution_provided = bool(request.solution_text)
+    if not solution_provided:
+        yield _event("stage_skipped", "solution_review", reason="해설이 제공되지 않음")
+    elif problem_ir is not None and independent_solution is not None:
+        yield _event("stage_start", "solution_review")
         review_model, review_failure = await _call_structured(
             provider,
             stage="solution_review",
@@ -242,28 +308,53 @@ async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> A
         solution_review = review_model if isinstance(review_model, SolutionReview) else None
         if review_failure:
             failures.append(review_failure)
+            yield _event("stage_failed", "solution_review", message=review_failure.message)
+        else:
+            assert solution_review is not None
+            yield _event(
+                "stage_complete", "solution_review", detail=f"{len(solution_review.steps)}단계 검토"
+            )
+    else:
+        yield _event("stage_skipped", "solution_review", reason="이전 단계 실패로 진행할 수 없음")
 
     # E. SymPy 검증
     verification_results: list[VerificationResult] = []
     if solution_review is not None:
+        yield _event("stage_start", "sympy_verification")
         for step in solution_review.steps:
             if step.sympy_check_candidate is not None:
                 verification_results.append(
                     verify_candidate(f"step-{step.index}", step.sympy_check_candidate)
                 )
         _reconcile_step_evidence(solution_review, verification_results)
+        verified = sum(1 for v in verification_results if v.outcome == "verified")
+        refuted = sum(1 for v in verification_results if v.outcome == "refuted")
+        yield _event(
+            "stage_complete",
+            "sympy_verification",
+            detail=f"검증 {verified}건, 반증 {refuted}건, 총 후보 {len(verification_results)}건",
+        )
+    else:
+        yield _event("stage_skipped", "sympy_verification", reason="검증할 해설 단계가 없음")
 
     answer_comparison = _compare_answers(request.provided_answer, independent_solution)
     condition_usage = _compute_condition_usage(problem_ir, independent_solution, solution_review)
 
     # F. 판정 종합 — 규칙 기반, LLM에 맡기지 않는다
+    yield _event("stage_start", "verdict")
     verdict, summary = determine_verdict(
-        independent_solution, answer_comparison, solution_review, verification_results, failures
+        independent_solution,
+        answer_comparison,
+        solution_review,
+        verification_results,
+        failures,
+        solution_provided=solution_provided,
     )
+    yield _event("stage_complete", "verdict", detail=verdict.value)
 
     confidence = 0.9 if not failures else 0.4
 
-    return AnalysisResult(
+    result = AnalysisResult(
         analysis_id=analysis_id,
         status=AnalysisStatus.COMPLETED,
         verdict=verdict,
@@ -280,3 +371,15 @@ async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> A
             provider=provider.name, model_id=settings.model_id, prompt_version=PROMPT_VERSION
         ),
     )
+    yield {"type": "result", "result": result}
+
+
+async def run_analysis_pipeline(request: AnalysisRequest, analysis_id: str) -> AnalysisResult:
+    """스트리밍이 필요 없는 호출자를 위한 래퍼. 진행 이벤트는 버리고 최종 결과만 반환한다."""
+    result: AnalysisResult | None = None
+    async for event in stream_analysis_pipeline(request, analysis_id):
+        if event["type"] == "result":
+            result = event["result"]
+    if result is None:
+        raise RuntimeError("파이프라인이 결과 없이 종료되었습니다.")
+    return result

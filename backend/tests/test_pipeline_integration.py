@@ -286,3 +286,56 @@ async def test_independent_solver_never_receives_solution_text_or_provided_answe
     assert len(review_calls) == 1
     assert secret_solution in review_calls[0]["user_prompt"]
     assert secret_answer in review_calls[0]["user_prompt"]
+
+
+@pytest.mark.asyncio
+async def test_no_solution_text_skips_review_stage_and_still_yields_pass(monkeypatch):
+    """해설(solution_text)은 선택 입력이다. 생략해도 문제 IR/독립 풀이/정답 비교/판정은
+    정상 동작해야 하고, 해설 검토 단계는 실패가 아니라 건너뛴 것으로 처리되어야 한다."""
+    fake = _install_fake_provider(
+        monkeypatch,
+        {
+            "problem_ir": PROBLEM_IR_RESPONSE,
+            "independent_solution": _solved_independent_solution("9"),
+            # "solution_review"는 의도적으로 넣지 않는다: 만약 파이프라인이 실수로 이
+            # 단계를 호출한다면 KeyError로 바로 드러난다.
+        },
+    )
+
+    result = await pipeline_module.run_analysis_pipeline(
+        _fixture_request(solution_text=None, provided_answer="9"), analysis_id="test-no-solution"
+    )
+
+    assert result.verdict == Verdict.PASS_
+    assert result.solution_review is None
+    assert result.failures == []
+    review_calls = [call for call in fake.calls if "SolutionReview" in call["system_prompt"]]
+    assert review_calls == []
+
+
+@pytest.mark.asyncio
+async def test_stream_emits_events_in_order_and_skips_solution_review_when_absent(monkeypatch):
+    fake = _install_fake_provider(
+        monkeypatch,
+        {
+            "problem_ir": PROBLEM_IR_RESPONSE,
+            "independent_solution": _solved_independent_solution("9"),
+        },
+    )
+
+    events = [
+        event
+        async for event in pipeline_module.stream_analysis_pipeline(
+            _fixture_request(solution_text=None, provided_answer="9"), analysis_id="test-stream"
+        )
+    ]
+
+    assert events[0] == {"type": "stage_start", "stage": "problem_ir", "label": "문제 구조화"}
+    types_and_stages = [(e["type"], e.get("stage")) for e in events]
+    assert ("stage_complete", "problem_ir") in types_and_stages
+    assert ("stage_complete", "independent_solution") in types_and_stages
+    assert ("stage_skipped", "solution_review") in types_and_stages
+    assert ("stage_complete", "verdict") in types_and_stages
+    assert events[-1]["type"] == "result"
+    assert events[-1]["result"].verdict == Verdict.PASS_
+    assert fake.calls  # provider가 실제로 호출됐는지(가짜 진행률이 아님을 뒷받침)

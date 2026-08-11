@@ -163,3 +163,41 @@ def test_disagreeing_solutions_alone_do_not_force_likely_error():
         [],
     )
     assert verdict != Verdict.LIKELY_ERROR
+
+
+def test_no_solution_provided_and_matched_answer_is_pass():
+    """해설(solution_text)은 선택 입력이다. 해설이 없어도(solution_review=None) 정답만
+    일치하면 판정 불가가 아니라 PASS여야 한다."""
+    verdict, reason = determine_verdict(
+        _solved(),
+        AnswerComparison(provided="5", independent="5", matched=True, evidence_type=EvidenceType.SYMPY_VERIFIED),
+        None,
+        [],
+        solution_provided=False,
+    )
+    assert verdict == Verdict.PASS_
+    assert "해설" in reason
+
+
+def test_no_solution_provided_and_mismatched_answer_is_still_likely_error():
+    """해설이 없어도 SymPy로 검증된 정답 불일치는 그대로 LIKELY_ERROR로 이어져야 한다."""
+    verdict, _ = determine_verdict(
+        _solved(final_answer="6", answer_normalized="6"),
+        AnswerComparison(provided="5", independent="6", matched=False, evidence_type=EvidenceType.SYMPY_VERIFIED),
+        None,
+        [],
+        solution_provided=False,
+    )
+    assert verdict == Verdict.LIKELY_ERROR
+
+
+def test_missing_solution_review_without_solution_provided_is_not_inconclusive():
+    """solution_provided=True일 때만 solution_review=None이 판정 불가 사유가 된다."""
+    verdict, _ = determine_verdict(
+        _solved(),
+        AnswerComparison(provided="5", independent="5", matched=True, evidence_type=EvidenceType.SYMPY_VERIFIED),
+        None,
+        [],
+        solution_provided=True,
+    )
+    assert verdict == Verdict.INCONCLUSIVE

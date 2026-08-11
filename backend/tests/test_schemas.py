@@ -29,6 +29,19 @@ def test_analysis_request_rejects_missing_required_fields():
         AnalysisRequest(solution_text="해설", provided_answer="1")
 
 
+def test_analysis_request_solution_text_is_optional():
+    req = AnalysisRequest(problem_text="문제", provided_answer="1")
+    assert req.solution_text is None
+
+
+def test_analysis_request_blank_solution_text_normalizes_to_none():
+    req = AnalysisRequest(problem_text="문제", solution_text="   ", provided_answer="1")
+    assert req.solution_text is None
+
+    req2 = AnalysisRequest(problem_text="문제", solution_text=None, provided_answer="1")
+    assert req2.solution_text is None
+
+
 def test_analysis_request_rejects_oversized_text():
     with pytest.raises(ValidationError):
         AnalysisRequest(

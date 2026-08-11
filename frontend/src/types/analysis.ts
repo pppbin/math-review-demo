@@ -28,7 +28,7 @@ export type AnalysisStatus = "pending" | "running" | "completed" | "failed";
 
 export interface AnalysisRequest {
   problem_text: string;
-  solution_text: string;
+  solution_text?: string;
   provided_answer: string;
   subject: Subject;
   metadata?: Record<string, string>;
@@ -175,3 +175,36 @@ export interface ApiErrorBody {
     details?: unknown;
   };
 }
+
+// backend/app/services/pipeline.py의 StageName/STAGE_LABELS와 대응한다.
+export type StageName =
+  | "problem_ir"
+  | "independent_solution"
+  | "solution_review"
+  | "sympy_verification"
+  | "verdict";
+
+export const STAGE_ORDER: StageName[] = [
+  "problem_ir",
+  "independent_solution",
+  "solution_review",
+  "sympy_verification",
+  "verdict",
+];
+
+export const STAGE_LABELS: Record<StageName, string> = {
+  problem_ir: "문제 구조화",
+  independent_solution: "독립 풀이",
+  solution_review: "해설 검토",
+  sympy_verification: "SymPy 검증",
+  verdict: "판정 종합",
+};
+
+export type PipelineEvent =
+  | { type: "created"; analysis_id: string }
+  | { type: "stage_start"; stage: StageName; label: string }
+  | { type: "stage_complete"; stage: StageName; label: string; detail?: string }
+  | { type: "stage_failed"; stage: StageName; label: string; message: string }
+  | { type: "stage_skipped"; stage: StageName; label: string; reason: string }
+  | { type: "result"; result: AnalysisResult }
+  | { type: "error"; message: string };

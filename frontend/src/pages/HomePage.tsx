@@ -1,8 +1,12 @@
-import { useMutation } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
-import { createAnalysis } from "../api/client";
-import { SUBJECTS, type Subject } from "../types/analysis";
+import { ApiError, streamAnalysis } from "../api/client";
+import {
+  AnalysisProgressModal,
+  createInitialStageStates,
+  type StageStates,
+} from "../components/AnalysisProgressModal";
+import { SUBJECTS, type PipelineEvent, type Subject } from "../types/analysis";
 
 const MAX_PROBLEM_TEXT_LENGTH = 8000;
 const MAX_SOLUTION_TEXT_LENGTH = 8000;
@@ -23,12 +27,10 @@ export function HomePage() {
   const [subject, setSubject] = useState<Subject>("기타");
   const [validationError, setValidationError] = useState<string | null>(null);
 
-  const mutation = useMutation({
-    mutationFn: createAnalysis,
-    onSuccess: (result) => {
-      navigate(`/analyses/${result.analysis_id}`);
-    },
-  });
+  const [isRunning, setIsRunning] = useState(false);
+  const [stageStates, setStageStates] = useState<StageStates | null>(null);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   function loadSample() {
     setProblemText(SAMPLE.problem_text);
@@ -41,7 +43,6 @@ export function HomePage() {
     if (!problemText.trim()) return "문제 원문을 입력하세요.";
     if (problemText.length > MAX_PROBLEM_TEXT_LENGTH)
       return `문제 원문은 ${MAX_PROBLEM_TEXT_LENGTH}자를 넘을 수 없습니다.`;
-    if (!solutionText.trim()) return "제공된 해설을 입력하세요.";
     if (solutionText.length > MAX_SOLUTION_TEXT_LENGTH)
       return `해설은 ${MAX_SOLUTION_TEXT_LENGTH}자를 넘을 수 없습니다.`;
     if (!providedAnswer.trim()) return "제공된 정답을 입력하세요.";
@@ -50,17 +51,66 @@ export function HomePage() {
     return null;
   }
 
-  function handleSubmit(event: FormEvent) {
+  function handleProgressEvent(event: PipelineEvent) {
+    if (event.type === "created") return;
+    if (event.type === "error") {
+      setStreamError(event.message);
+      return;
+    }
+    setStageStates((prev) => {
+      if (!prev) return prev;
+      if (event.type === "stage_start") {
+        return { ...prev, [event.stage]: { status: "running" } };
+      }
+      if (event.type === "stage_complete") {
+        return { ...prev, [event.stage]: { status: "done", detail: event.detail } };
+      }
+      if (event.type === "stage_failed") {
+        return { ...prev, [event.stage]: { status: "failed", detail: event.message } };
+      }
+      if (event.type === "stage_skipped") {
+        return { ...prev, [event.stage]: { status: "skipped", detail: event.reason } };
+      }
+      return prev;
+    });
+  }
+
+  async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     const error = validate();
     setValidationError(error);
     if (error) return;
-    mutation.mutate({
-      problem_text: problemText,
-      solution_text: solutionText,
-      provided_answer: providedAnswer,
-      subject,
-    });
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setStreamError(null);
+    setStageStates(createInitialStageStates());
+    setIsRunning(true);
+
+    try {
+      const result = await streamAnalysis(
+        {
+          problem_text: problemText,
+          solution_text: solutionText.trim() || undefined,
+          provided_answer: providedAnswer,
+          subject,
+        },
+        handleProgressEvent,
+        controller.signal,
+      );
+      navigate(`/analyses/${result.analysis_id}`);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setStreamError(err instanceof ApiError ? err.message : "분석 요청이 실패했습니다.");
+    } finally {
+      setIsRunning(false);
+    }
+  }
+
+  function handleModalClose() {
+    abortControllerRef.current?.abort();
+    setStageStates(null);
+    setStreamError(null);
   }
 
   return (
@@ -108,8 +158,11 @@ export function HomePage() {
 
         <div>
           <label htmlFor="solution" className="block text-sm font-medium text-gray-700 dark:text-gray-300">
-            제공된 해설
+            제공된 해설 <span className="font-normal text-gray-400">(선택)</span>
           </label>
+          <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+            해설을 비워두면 해설 검토 없이 정답만 독립적으로 비교합니다.
+          </p>
           <textarea
             id="solution"
             rows={6}
@@ -139,11 +192,6 @@ export function HomePage() {
             {validationError}
           </p>
         )}
-        {mutation.isError && (
-          <p role="alert" className="text-sm text-red-600 dark:text-red-400">
-            {(mutation.error as Error).message}
-          </p>
-        )}
 
         <div className="flex gap-3">
           <button
@@ -155,13 +203,21 @@ export function HomePage() {
           </button>
           <button
             type="submit"
-            disabled={mutation.isPending}
+            disabled={isRunning}
             className="rounded bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
           >
-            {mutation.isPending ? "검수 중..." : "검수 시작"}
+            {isRunning ? "검수 중..." : "검수 시작"}
           </button>
         </div>
       </form>
+
+      {stageStates && (
+        <AnalysisProgressModal
+          stages={stageStates}
+          errorMessage={streamError}
+          onClose={handleModalClose}
+        />
+      )}
     </div>
   );
 }

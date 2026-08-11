@@ -23,7 +23,10 @@ def determine_verdict(
     solution_review: SolutionReview | None,
     verification_results: list[VerificationResult],
     failures: list[AnalysisFailure] | None = None,
+    solution_provided: bool = True,
 ) -> tuple[Verdict, str]:
+    """해설(solution_text)은 선택 입력이다. solution_provided=False면 해설 검토 단계 자체를
+    건너뛴 것이므로, solution_review가 None이어도 '실패'가 아니라 정상 상태로 취급한다."""
     failures = failures or []
 
     # 1. 직접 반증된 등식/부등식
@@ -47,11 +50,13 @@ def determine_verdict(
         )
 
     # 4. 핵심 단계가 아예 없으면(독립 풀이 실패, 해설 검토 실패 등) 더 진행할 수 없다.
+    # 해설이 애초에 제공되지 않았다면(solution_provided=False) solution_review가 None인 것은
+    # 실패가 아니라 의도된 건너뜀이므로 판정 불가 사유에서 제외한다.
     core_stage_missing = (
         independent_solution is None
-        or solution_review is None
         or answer_comparison is None
         or independent_solution.status == SolutionStatus.UNSOLVED
+        or (solution_provided and solution_review is None)
     )
     if core_stage_missing:
         reason = "독립 풀이 또는 해설 검토를 완료하지 못해 판정할 수 없습니다."
@@ -60,7 +65,7 @@ def determine_verdict(
         return Verdict.INCONCLUSIVE, reason
 
     # 2. 최초 오류 의심 단계 (직접 검증되지는 않음, 위 1번에서 이미 걸러짐)
-    if solution_review.first_suspected_error_step is not None:
+    if solution_review is not None and solution_review.first_suspected_error_step is not None:
         return Verdict.REVIEW_REQUIRED, "해설에서 최초로 의심되는 오류 단계가 발견되었습니다."
 
     if independent_solution.status == SolutionStatus.UNCERTAIN:
@@ -75,19 +80,28 @@ def determine_verdict(
             "제공된 정답과 독립 정답이 일치하지 않지만, 직접적인 검증 근거는 부족합니다.",
         )
 
-    problematic_steps = [
-        s
-        for s in solution_review.steps
-        if s.status
-        in (StepStatus.INVALID, StepStatus.INSUFFICIENT_JUSTIFICATION, StepStatus.UNCERTAIN)
-    ]
+    problematic_steps = (
+        [
+            s
+            for s in solution_review.steps
+            if s.status
+            in (StepStatus.INVALID, StepStatus.INSUFFICIENT_JUSTIFICATION, StepStatus.UNCERTAIN)
+        ]
+        if solution_review is not None
+        else []
+    )
     if problematic_steps:
         return (
             Verdict.REVIEW_REQUIRED,
             "해설의 일부 단계가 타당성 부족 또는 불확실로 표시되었습니다.",
         )
 
-    # 3. 정답 일치, 직접 검증 실패 없음, 모든 단계가 타당함
+    # 3. 정답 일치, 직접 검증 실패 없음, 모든 단계가 타당함(또는 애초에 검토할 해설이 없음)
+    if solution_review is None:
+        return (
+            Verdict.PASS_,
+            "해설이 제공되지 않아 정답만 비교했습니다. 제공된 정답과 독립 정답이 일치합니다.",
+        )
     return (
         Verdict.PASS_,
         "제공된 정답과 독립 정답이 일치하고, 해설의 모든 단계가 타당한 것으로 확인되었습니다.",
